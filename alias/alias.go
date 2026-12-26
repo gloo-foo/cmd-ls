@@ -11,7 +11,10 @@ import (
 )
 
 // Ls re-exports the constructor.
-func Ls(path gloo.File, opts ...any) gloo.Source[[]byte] { return command.Ls(path, opts...) }
+func Ls(path gloo.File, options ...Option) gloo.Source[[]byte] { return command.Ls(path, options...) }
+
+// Option is one setting of [Ls].
+type Option = command.Option
 
 // Fs re-exports the filesystem injector (LsFs).
 type Fs = command.LsFs

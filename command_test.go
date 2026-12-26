@@ -1,199 +1,128 @@
 package command_test
 
 import (
-	"context"
-	"fmt"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	gloo "github.com/gloo-foo/framework"
-	"github.com/gloo-foo/framework/patterns"
 	"github.com/spf13/afero"
 
 	command "github.com/gloo-foo/cmd-ls"
 )
 
-// collect lists /dir on an in-memory fixture and returns the emitted lines in
-// the exact order ls produced them. ls relies on afero.ReadDir/Walk, both of
-// which sort by name, so the order is deterministic and asserted verbatim — no
-// test-side re-sorting that would mask a sort regression.
-func collect(t *testing.T, fs afero.Fs, path gloo.File, opts ...any) []string {
+// run returns the names and the errors of a source.
+func run(t *testing.T, source gloo.Source[[]byte]) ([]string, []error) {
 	t.Helper()
-	all := append([]any{command.LsFs{Fs: fs}}, opts...)
-	items, err := gloo.Collect(context.Background(), command.Ls(path, all...).Stream(context.Background()))
-	if err != nil {
-		t.Fatalf("collect: %v", err)
+	var names []string
+	var errs []error
+	for item := range source.Stream(t.Context()).Chan() {
+		if item.Error != nil {
+			errs = append(errs, item.Error)
+			continue
+		}
+		names = append(names, string(item.Value))
 	}
-	out := make([]string, len(items))
-	for i, b := range items {
-		out[i] = string(b)
-	}
-	return out
+	return names, errs
 }
 
-func assertLines(t *testing.T, got, want []string) {
+// tree returns a filesystem in memory.
+func tree(t *testing.T) afero.Fs {
 	t.Helper()
-	if !slices.Equal(got, want) {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-}
-
-// seed writes the given path→contents pairs into a fresh in-memory fs.
-func seed(t *testing.T, files map[string]string) afero.Fs {
-	t.Helper()
-	fs := afero.NewMemMapFs()
-	for path, body := range files {
-		if err := afero.WriteFile(fs, path, []byte(body), 0o644); err != nil {
-			t.Fatalf("seed %s: %v", path, err)
+	memory := afero.NewMemMapFs()
+	for _, file := range []string{"/r/b/z", "/r/b/.k/y", "/r/a", "/r/B", "/r/b.x", "/r/.h/v", "/r/.i"} {
+		if err := afero.WriteFile(memory, file, []byte("text"), 0o640); err != nil {
+			t.Fatal(err)
 		}
 	}
-	return fs
+	return memory
 }
 
-func TestLs_DefaultListsVisibleSortedByName(t *testing.T) {
-	fs := seed(t, map[string]string{
-		"/dir/bravo.txt": "",
-		"/dir/alpha.txt": "",
-		"/dir/.hidden":   "",
-	})
-	// Lexical order, hidden entry omitted by default.
-	assertLines(t, collect(t, fs, "/dir"), []string{"alpha.txt", "bravo.txt"})
-}
-
-func TestLs_EmptyDir(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	if err := fs.MkdirAll("/empty", 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	assertLines(t, collect(t, fs, "/empty"), []string{})
-}
-
-func TestLs_AllShowsHidden(t *testing.T) {
-	fs := seed(t, map[string]string{
-		"/dir/.hidden":     "",
-		"/dir/visible.txt": "",
-	})
-	// "." sorts before letters, so .hidden leads.
-	assertLines(t, collect(t, fs, "/dir", command.LsAll),
-		[]string{".hidden", "visible.txt"})
-}
-
-func TestLs_NoAllMatchesDefault(t *testing.T) {
-	fs := seed(t, map[string]string{
-		"/dir/.hidden":     "",
-		"/dir/visible.txt": "",
-	})
-	assertLines(t, collect(t, fs, "/dir", command.LsNoAll), []string{"visible.txt"})
-}
-
-func TestLs_RecursiveEmitsRelativePaths(t *testing.T) {
-	fs := seed(t, map[string]string{
-		"/dir/a.txt":     "",
-		"/dir/sub/b.txt": "",
-	})
-	// Walk yields the root (dropped), sub, then sub/b.txt — depth-first, sorted.
-	assertLines(t, collect(t, fs, "/dir", command.LsRecursive),
-		[]string{"a.txt", "sub", "sub/b.txt"})
-}
-
-func TestLs_RecursiveHidesHiddenSubtree(t *testing.T) {
-	fs := seed(t, map[string]string{
-		"/dir/a.txt":              "",
-		"/dir/.hidden/secret.txt": "",
-	})
-	// The hidden directory's whole subtree is pruned.
-	assertLines(t, collect(t, fs, "/dir", command.LsRecursive), []string{"a.txt"})
-}
-
-func TestLs_RecursiveAllIncludesHiddenSubtree(t *testing.T) {
-	fs := seed(t, map[string]string{
-		"/dir/a.txt":              "",
-		"/dir/.hidden/secret.txt": "",
-	})
-	assertLines(t, collect(t, fs, "/dir", command.LsRecursive, command.LsAll),
-		[]string{".hidden", ".hidden/secret.txt", "a.txt"})
-}
-
-func TestLs_LongFormatRendersPermSizeName(t *testing.T) {
-	fs := seed(t, map[string]string{"/dir/a.txt": "hello"})
-	assertLines(t, collect(t, fs, "/dir", command.LsLongFormat),
-		[]string{"-rw-r--r-- 5 a.txt"})
-}
-
-func TestLs_NoLongFormatMatchesDefault(t *testing.T) {
-	fs := seed(t, map[string]string{"/dir/a.txt": "hello"})
-	assertLines(t, collect(t, fs, "/dir", command.LsNoLongFormat), []string{"a.txt"})
-}
-
-func TestLs_ReadDirErrorPropagates(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	_, err := gloo.Collect(context.Background(),
-		command.Ls("/missing", command.LsFs{Fs: fs}).Stream(context.Background()))
-	if err == nil {
-		t.Fatal("expected error listing a nonexistent directory")
+func TestLs(t *testing.T) {
+	memory := command.LsFs{Fs: tree(t)}
+	recursive, all := command.LsRecursive, command.LsAll
+	for _, tt := range []struct {
+		name    string
+		path    gloo.File
+		options []command.Option
+		want    []string
+	}{
+		{name: "L1 names", path: "/r", want: []string{"B", "a", "b", "b.x"}},
+		{name: "L1 a path with a separator", path: "/r/", want: []string{"B", "a", "b", "b.x"}},
+		{name: "L1 a file", path: "/r/a", want: []string{"/r/a"}},
+		{name: "L1 a hidden file", path: "/r/.i", want: []string{"/r/.i"}},
+		{name: "L2 all", path: "/r", options: []command.Option{all}, want: []string{".h", ".i", "B", "a", "b", "b.x"}},
+		{name: "L2 a hidden directory", path: "/r/.h", want: []string{"v"}},
+		{name: "L3 recursive", path: "/r", options: []command.Option{recursive}, want: []string{"B", "a", "b", "b/z", "b.x"}},
+		{name: "L3 a path with a separator", path: "/r/", options: []command.Option{recursive}, want: []string{"B", "a", "b", "b/z", "b.x"}},
+		{name: "L3 a hidden directory", path: "/r/.h", options: []command.Option{recursive}, want: []string{"v"}},
+		{name: "L3 all", path: "/r", options: []command.Option{recursive, all}, want: []string{".h", ".h/v", ".i", "B", "a", "b", "b/.k", "b/.k/y", "b/z", "b.x"}},
+		{name: "L4 long", path: "/r/b", options: []command.Option{command.LsLongFormat}, want: []string{"-rw-r----- 4 z"}},
+		{name: "L4 a long file", path: "/r/a", options: []command.Option{command.LsLongFormat}, want: []string{"-rw-r----- 4 /r/a"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := command.Ls(tt.path, append(tt.options, memory)...)
+			for range 2 { // a source can run again
+				if got, errs := run(t, source); !slices.Equal(got, tt.want) || errs != nil {
+					t.Errorf("got %q, %v, want %q", got, errs, tt.want)
+				}
+			}
+		})
 	}
 }
 
-func TestLs_RecursiveWalkErrorPropagates(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	// afero.Walk first Lstat's the root; a missing root surfaces as a walk error.
-	_, err := gloo.Collect(context.Background(),
-		command.Ls("/missing", command.LsFs{Fs: fs}, command.LsRecursive).Stream(context.Background()))
-	if err == nil {
-		t.Fatal("expected error walking a nonexistent directory")
+func TestLs_OperatingSystem(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := errors.Join(
+		os.Mkdir("d", 0o700), os.WriteFile(filepath.Join("d", ".f"), nil, 0o600), os.Symlink("d", "link"),
+		os.Symlink("../none", filepath.Join("d", "x")),
+	); err != nil {
+		t.Fatal(err)
+	}
+	options := []command.Option{command.LsRecursive, command.LsAll}
+	for _, tt := range []struct {
+		name string
+		path gloo.File
+		want []string
+	}{
+		{name: "L3 the current directory", path: ".", want: []string{"d", "d/.f", "d/x", "link"}},
+		{name: "L5 a link", path: "link", want: []string{".f", "x"}},
+		{name: "L5 a broken link", path: "d/x", want: []string{"d/x"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got, errs := run(t, command.Ls(tt.path, options...)); !slices.Equal(got, tt.want) || errs != nil {
+				t.Errorf("got %q, %v, want %q", got, errs, tt.want)
+			}
+		})
 	}
 }
 
-func TestLs_StopsWhenConsumerStops(t *testing.T) {
-	// A directory larger than the stream buffer (64) makes the source block on a
-	// send past the buffer; Take(1) tears it down, exercising the "consumer
-	// stopped" branch where send reports false and listing halts early.
-	fs := afero.NewMemMapFs()
-	for i := range 200 {
-		if err := afero.WriteFile(fs, fmt.Sprintf("/dir/f%03d.txt", i), []byte(""), 0o644); err != nil {
-			t.Fatalf("seed: %v", err)
-		}
-	}
-	out := gloo.From(context.Background(),
-		command.Ls("/dir", command.LsFs{Fs: fs}), patterns.Take[[]byte](1))
-	items, err := gloo.Collect(context.Background(), out)
-	if err != nil {
-		t.Fatalf("collect: %v", err)
-	}
-	assertLines(t, []string{string(items[0])}, []string{"f000.txt"})
+// lockedFs fails to open one path.
+type lockedFs struct {
+	afero.Fs
+	path string
 }
 
-func TestLs_RecursiveStopsWhenConsumerStops(t *testing.T) {
-	fs := afero.NewMemMapFs()
-	for i := range 200 {
-		if err := afero.WriteFile(fs, fmt.Sprintf("/dir/f%03d.txt", i), []byte(""), 0o644); err != nil {
-			t.Fatalf("seed: %v", err)
-		}
+func (l lockedFs) Open(name string) (afero.File, error) {
+	if name == l.path {
+		return nil, fs.ErrPermission
 	}
-	out := gloo.From(context.Background(),
-		command.Ls("/dir", command.LsFs{Fs: fs}, command.LsRecursive), patterns.Take[[]byte](1))
-	items, err := gloo.Collect(context.Background(), out)
-	if err != nil {
-		t.Fatalf("collect: %v", err)
-	}
-	if len(items) != 1 {
-		t.Fatalf("got %d items, want 1", len(items))
-	}
+	return l.Fs.Open(name)
 }
 
-func TestLs_DefaultFilesystemIsOS(t *testing.T) {
-	// With no LsFs injected, Ls must read the real OS filesystem. Listing this
-	// package's own source directory proves the OS default is wired without
-	// depending on any particular file's contents.
-	items, err := gloo.Collect(context.Background(), command.Ls(".").Stream(context.Background()))
-	if err != nil {
-		t.Fatalf("collect: %v", err)
+func TestLs_Errors(t *testing.T) {
+	got, errs := run(t, command.Ls("/r", command.LsFs{Fs: lockedFs{Fs: tree(t), path: "/r/b"}}, command.LsRecursive))
+	if want := []string{"B", "a", "b", "b.x"}; !slices.Equal(got, want) {
+		t.Errorf("L6: got %q, want %q", got, want)
 	}
-	names := make([]string, len(items))
-	for i, b := range items {
-		names[i] = string(b)
+	if len(errs) != 1 || !errors.Is(errs[0], fs.ErrPermission) {
+		t.Errorf("L6: got %v, want one fs.ErrPermission", errs)
 	}
-	if !slices.Contains(names, "command.go") {
-		t.Fatalf("OS listing of . missing command.go: %v", names)
+	if got, errs = run(t, command.Ls("/none", command.LsFs{Fs: tree(t)})); got != nil || len(errs) != 1 ||
+		!errors.Is(errs[0], fs.ErrNotExist) {
+		t.Errorf("got %q, %v, want one fs.ErrNotExist", got, errs)
 	}
 }

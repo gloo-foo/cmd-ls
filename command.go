@@ -1,141 +1,75 @@
+// Package command provides ls, which outputs the names in a directory.
 package command
 
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"path/filepath"
 	"strings"
 
 	gloo "github.com/gloo-foo/framework"
+	"github.com/gloo-foo/framework/patterns"
 	"github.com/spf13/afero"
 )
 
-// LsFs injects the filesystem Ls reads from. Tests pass an in-memory fs
-// (afero.NewMemMapFs()); production callers omit it and get the OS filesystem.
-type LsFs struct{ afero.Fs }
-
-// value returns the configured filesystem, defaulting to the OS filesystem.
-func (f LsFs) value() afero.Fs {
-	if f.Fs == nil {
-		return afero.NewOsFs()
-	}
-	return f.Fs
-}
-
-// Ls returns a Source that lists the entries of a directory, one name per item.
-// Entries are emitted in the lexical order afero.ReadDir guarantees. By default,
-// entries whose names start with "." are hidden.
+// Ls is a source of the names in the directory path, one name in a line.
 //
-// Options:
-//   - LsAll (-a): also list entries whose names start with ".".
-//   - LsRecursive (-R): walk subdirectories, emitting paths relative to the root.
-//   - LsLongFormat (-l): emit "<perm> <size> <name>" per entry.
-//   - LsFs: read from a custom afero.Fs (defaults to the OS filesystem).
-func Ls(path gloo.File, opts ...any) gloo.Source[[]byte] {
-	f := fold(opts)
-	return lsSource{
-		fs:    f.fs.value(),
-		path:  string(path),
-		flags: f,
+//   - L1: The names are in byte order. If path is not a directory, the output is path.
+//   - L2: A name that starts with "." is hidden. LsAll (-a) selects the hidden names.
+//     The names "." and ".." are not a part of the output.
+//   - L3: LsRecursive (-R) adds the entries of each directory after the directory, as
+//     paths below path. It does not go into a hidden directory without LsAll.
+//   - L4: LsLongFormat (-l) puts the mode and the size before each name, with a space
+//     after each of them.
+//   - L5: If path is a symbolic link to a directory, ls lists that directory.
+//     LsRecursive does not go through another link.
+//   - L6: A directory that ls cannot read does not stop the run. Its error comes after
+//     the last name.
+func Ls(path gloo.File, options ...Option) gloo.Source[[]byte] {
+	return source{path: path, settings: gloo.Configure(Settings{fs: afero.NewOsFs()}, options...)}
+}
+
+// source is the stream of one [Ls] call. It is a value, so it can run again.
+type source struct {
+	path     gloo.File
+	settings Settings
+}
+
+// Stream starts the names.
+func (s source) Stream(ctx context.Context) gloo.Stream[[]byte] {
+	walk := gloo.Walk{Fs: s.settings.fs, Root: s.path, Descend: s.settings.isListed, IsRootFollowed: true}
+	return gloo.From(ctx, walk, patterns.FilterMap(func(entry gloo.Entry) ([]byte, bool, error) {
+		return s.line(entry), s.settings.selects(entry), nil
+	}))
+}
+
+// isListed reports whether the entries of a directory are a part of the output.
+func (s Settings) isListed(entry gloo.Entry) bool {
+	return entry.Depth == 0 || bool(s.isRecursive) && s.selects(entry)
+}
+
+// selects reports whether the entry is a part of the output.
+func (s Settings) selects(entry gloo.Entry) bool {
+	if entry.Depth == 0 {
+		return !entry.Info.IsDir()
 	}
+	return bool(s.isAll) || !strings.HasPrefix(entry.Info.Name(), ".")
 }
 
-// lsSource lists a directory on its filesystem. It is an immutable value that
-// satisfies gloo.Source, carrying the configured listing options.
-type lsSource struct {
-	fs    afero.Fs
-	path  string
-	flags flags
-}
-
-func (s lsSource) Stream(ctx context.Context) gloo.Stream[[]byte] {
-	return gloo.Generate(ctx, func(_ context.Context, send func([]byte) bool, sendErr func(error)) {
-		s.list(send, sendErr)
-	})
-}
-
-// list dispatches to the recursive or flat walk based on the -R flag.
-func (s lsSource) list(send sendFunc, sendErr errFunc) {
-	if bool(s.flags.isRecursive) {
-		s.walkRecursive(send, sendErr)
-		return
-	}
-	s.listFlat(send, sendErr)
-}
-
-// sendFunc emits one rendered entry; it reports false when the consumer stopped.
-type sendFunc func([]byte) bool
-
-// errFunc reports a terminal listing error to the stream.
-type errFunc func(error)
-
-func (s lsSource) listFlat(send sendFunc, sendErr errFunc) {
-	entries, err := afero.ReadDir(s.fs, s.path)
-	if err != nil {
-		sendErr(err)
-		return
-	}
-	for _, e := range entries {
-		if s.isHidden(e) {
-			continue
-		}
-		if stopped := !send(s.format(e.Name(), e)); stopped {
-			return
-		}
-	}
-}
-
-func (s lsSource) walkRecursive(send sendFunc, sendErr errFunc) {
-	sendErr(afero.Walk(s.fs, s.path, s.visit(send)))
-}
-
-// visit returns the afero.Walk callback. It skips hidden entries (unless -a),
-// the root itself, and emits every other entry by its path relative to the root.
-func (s lsSource) visit(send sendFunc) filepath.WalkFunc {
-	return func(path string, info fs.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if s.isHidden(info) {
-			return skipHidden(info)
-		}
-		if rel := s.relativize(path); rel != "" {
-			send(s.format(rel, info))
-		}
-		return nil
-	}
-}
-
-// isHidden reports whether info is a hidden entry that the current flags exclude.
-// With -a nothing is hidden.
-func (s lsSource) isHidden(info fs.FileInfo) bool {
-	return !bool(s.flags.isAll) && strings.HasPrefix(info.Name(), ".")
-}
-
-// skipHidden tells Walk to prune a hidden directory's whole subtree, or to drop
-// a single hidden file (nil) without aborting the walk.
-func skipHidden(info fs.FileInfo) error {
-	if info.IsDir() {
-		return filepath.SkipDir
-	}
-	return nil
-}
-
-// relativize renders a walk path relative to the listing root. afero.Walk only
-// ever yields the root itself or paths beneath it (root joined with child
-// names), so trimming the root prefix and its separator is exact — and, unlike
-// filepath.Rel, total: it has no error case to leave uncovered. The root itself
-// trims to "" and is dropped by the caller.
-func (s lsSource) relativize(path string) string {
-	rel := strings.TrimPrefix(path, s.path)
-	return strings.TrimPrefix(rel, string(filepath.Separator))
-}
-
-// format renders one entry, long form when -l is set, else just the name.
-func (s lsSource) format(name string, info fs.FileInfo) []byte {
-	if !bool(s.flags.isLongFormat) {
+// line returns the output for the entry.
+func (s source) line(entry gloo.Entry) []byte {
+	name := s.name(entry)
+	if !s.settings.isLongFormat {
 		return []byte(name)
 	}
-	return fmt.Appendf(nil, "%s %d %s", info.Mode().String(), info.Size(), name)
+	return fmt.Appendf(nil, "%s %d %s", entry.Info.Mode(), entry.Info.Size(), name)
+}
+
+// name returns the path of the entry below s.path, or s.path itself.
+func (s source) name(entry gloo.Entry) string {
+	if entry.Depth == 0 {
+		return string(s.path)
+	}
+	below := strings.TrimPrefix(string(entry.Path), string(s.path))
+	return strings.TrimPrefix(below, string(filepath.Separator))
 }

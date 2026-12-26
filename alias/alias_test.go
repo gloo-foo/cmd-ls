@@ -36,9 +36,9 @@ func fixture(t *testing.T) afero.Fs {
 	return fs
 }
 
-func list(t *testing.T, opts ...any) []string {
+func list(t *testing.T, options ...ls.Option) []string {
 	t.Helper()
-	src := ls.Ls("/dir", opts...)
+	src := ls.Ls("/dir", options...)
 	items, err := gloo.Collect(context.Background(), src.Stream(context.Background()))
 	if err != nil {
 		t.Fatalf("collect: %v", err)
